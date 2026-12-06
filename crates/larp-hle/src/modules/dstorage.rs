@@ -446,22 +446,41 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let offload = super::placement::offload_threads();
+        let default_workers = if offload >= 4 {
+            // Dedicated secondary CCD/E-cores: 8 workers saturates NVMe +
+            // decompression without mutex convoy or excess memory overhead.
+            offload.clamp(4, 8)
+        } else {
+            (logical / 2).clamp(4, 8)
+        };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let shared_cores = offload == 0;
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        super::placement::offload_thread();
+                        if shared_cores {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            // SAFETY: plain priority adjustment on this worker thread.
+                            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        }
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, offload_cores = offload, "dstorage: workers started");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -517,7 +536,11 @@ fn work(scheduler: &'static Scheduler) {
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
+            let queued: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
+            let wake = queued.min(8);
+            for _ in 0..wake {
+                scheduler.work.notify_one();
+            }
         }
         scheduler.finished.notify_all();
     }
@@ -571,10 +594,11 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns the number of read jobs
+    /// newly made runnable so the caller wakes only as many workers as needed.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -586,17 +610,21 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let mut added_reads = 0usize;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.reads.push_back((seq, request, now, into));
+                    added_reads += 1;
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -605,6 +633,7 @@ impl Lanes {
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        added_reads
     }
 }
 
@@ -850,8 +879,10 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let added = lanes.submit(id);
+            for _ in 0..added.min(16) {
+                scheduler.work.notify_one();
+            }
             continue;
         }
         lanes = scheduler
@@ -877,8 +908,11 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let added = lanes.submit(id);
+    drop(lanes);
+    for _ in 0..added.min(16) {
+        scheduler.work.notify_one();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never

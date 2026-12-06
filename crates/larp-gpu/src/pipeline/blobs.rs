@@ -695,6 +695,7 @@ fn send(job: Job) -> bool {
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+            crate::host::background_thread();
             // Below the title's threads and ours that it waits for.
             // SAFETY: a plain call on our own thread.
             unsafe {

@@ -865,7 +865,10 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        // Keep shadow refresh workers on fast/V-Cache cores alongside the
+        // submit thread so dirty title buffers stay L3-local without cross-CCD
+        // snoops or waking a sleeping secondary CCD every frame.
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 4);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -905,26 +908,31 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let total = jobs.len();
+    let done = Arc::new((std::sync::atomic::AtomicUsize::new(total), Mutex::new(false), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
             .into_iter()
             .map(|job| {
-                let left = left.clone();
+                let done = done.clone();
                 Box::new(move || {
                     job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
+                    if done.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let mut finished = done.1.lock().unwrap_or_else(|e| e.into_inner());
+                        *finished = true;
+                        done.2.notify_all();
                     }
                 }) as Job
             })
             .collect();
         queue.push(WideBatch { id, jobs });
     }
-    workers.more.notify_all();
+    // Wake only as many workers as other jobs exist (this thread takes jobs too).
+    let wake = (total - 1).min(4);
+    for _ in 0..wake {
+        workers.more.notify_one();
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -945,12 +953,13 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if done.0.load(Ordering::Acquire) > 0 {
+        let mut finished = done.1.lock().unwrap_or_else(|e| e.into_inner());
+        let _noted = crate::stall::doing(crate::stall::Doing::WideWait, done.0.load(Ordering::Relaxed) as u64);
+        while !*finished && done.0.load(Ordering::Acquire) > 0 {
+            finished = done.2.wait(finished).unwrap_or_else(|e| e.into_inner());
+        }
     }
-    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);

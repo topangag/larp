@@ -1246,6 +1246,15 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
+/// Bumped whenever [`PRESENTING`] is mutated by the presenting/resize thread
+/// so [`pacer`] can abort a sub-millisecond tail wait immediately.
+static PACER_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn bump_pacer() {
+    PACER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    WAITING.notify_one();
+}
 
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
@@ -1408,6 +1417,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        PACER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1426,10 +1436,32 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
+        // SAFETY: our fence.
+        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+            // SAFETY: plain event paired with our own D3D12 fence.
+            if let Ok(event) = unsafe { CreateEventW(None, false, false, None) } {
+                let waited = unsafe {
+                    self.fence
+                        .SetEventOnCompletion(self.sent, event)
+                        .map(|()| WaitForSingleObject(event, 2000))
+                };
+                // SAFETY: handle created above.
+                let _ = unsafe { CloseHandle(event) };
+                if waited.is_ok() {
+                    return;
+                }
+            }
+        }
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
+            crate::timing::sleep_short(Duration::from_micros(200));
         }
     }
 
@@ -2287,13 +2319,14 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
-    WAITING.notify_one();
+    bump_pacer();
     true
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    PACER_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -2302,6 +2335,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    WAITING.notify_one();
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2331,17 +2365,27 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
-    crate::host::frame_thread();
+    crate::host::sync_thread();
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let Some(host) = crate::host::host() else { return };
+    // Margin handed to precision sleep/spin after the Condvar coarse wait.
+    const PRECISION_WINDOW: Duration = Duration::from_micros(2_000);
+    const ANCHOR_POLL: Duration = Duration::from_micros(150);
     let mut presenting = held(&PRESENTING);
     loop {
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; waited for and shifted by at most `anchor_wait_cap`
-        // (`interval / (each + 1) - margin`), so the title's own picture
-        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
-        // strictly ahead of its next present across 2x, 3x, and 4x.
+        // each follows the one before by a whole step. Waited for and shifted
+        // by at most `anchor_wait_cap` (`interval / (each + 1) - margin`), so
+        // the title's own picture (`Kept`, queued at
+        // `interval * each / (each + 1)`) always stays strictly ahead of its
+        // next present across 2x, 3x, and 4x.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2357,10 +2401,30 @@ fn pacer() {
                     *at += shift;
                 }
             } else {
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                let fence = p.fence.clone();
+                let deadline = since + most;
+                let epoch = PACER_GEN.load(std::sync::atomic::Ordering::Acquire);
+                drop(presenting);
+                // Short sub-ms high-res poll with instant abort if the GPU
+                // finishes the generated frame or a new title frame arrives.
+                let mut spins = 0u32;
+                while PACER_GEN.load(std::sync::atomic::Ordering::Acquire) == epoch {
+                    // SAFETY: cloned D3D12 fence.
+                    if unsafe { fence.GetCompletedValue() } >= value || Instant::now() >= deadline {
+                        break;
+                    }
+                    if spins < 32 {
+                        spins += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        crate::timing::sleep_short(rem.min(ANCHOR_POLL));
+                    }
+                }
+                presenting = held(&PRESENTING);
                 continue;
             }
         }
@@ -2370,7 +2434,24 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let rem = at - now;
+                    if rem > PRECISION_WINDOW {
+                        // Coarse wait under the Condvar (wakes immediately on
+                        // new title frames) until we enter the final 2 ms.
+                        WAITING
+                            .wait_timeout(presenting, rem - PRECISION_WINDOW)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    } else {
+                        // Precision sub-ms tail outside the mutex so a new
+                        // title frame can still proceed without waiting.
+                        let epoch = PACER_GEN.load(std::sync::atomic::Ordering::Acquire);
+                        drop(presenting);
+                        crate::timing::sleep_until_or(at, || {
+                            PACER_GEN.load(std::sync::atomic::Ordering::Acquire) != epoch
+                        });
+                        held(&PRESENTING)
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)

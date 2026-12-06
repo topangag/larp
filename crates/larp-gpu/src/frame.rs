@@ -154,10 +154,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        crate::timing::sleep_for(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        crate::timing::sleep_for(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };

@@ -1045,6 +1045,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                background_thread();
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -1701,19 +1702,79 @@ pub fn on_every_report(report: fn()) {
 /// title's threads calls first (`larp-hle`'s placement: binds it where
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_SYNC_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_OFFLOAD_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+static OFFLOAD_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
-/// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
-/// it.
+/// Sets what each latency-critical GPU sync/pacer thread calls first (fast
+/// cores + elevated thread priority).
+pub fn on_sync_thread(start: fn()) {
+    let _ = ON_SYNC_THREAD.set(start);
+}
+
+/// Sets what each offload worker thread calls first (dedicated secondary
+/// CCD/E-cores when available, so heavy copies/resets/decompression never
+/// contend with title threads or thrash 3D V-Cache).
+pub fn on_offload_thread(start: fn()) {
+    let _ = ON_OFFLOAD_THREAD.set(start);
+}
+
+/// Sets what each low-priority background thread calls first (secondary cores
+/// + `THREAD_PRIORITY_BELOW_NORMAL`).
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
+/// Records how many dedicated secondary/offload logical processors exist
+/// (0 on uniform CPUs or when offload isolation is disabled).
+pub fn set_offload_threads(count: usize) {
+    OFFLOAD_THREADS.store(count, Ordering::Relaxed);
+}
+
+/// Number of dedicated secondary/offload logical processors (0 if none).
+#[allow(dead_code)]
+pub(crate) fn offload_threads() -> usize {
+    OFFLOAD_THREADS.load(Ordering::Relaxed)
+}
+
+/// Called first by each of the layer's general frame threads.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by latency-critical sync/pacer threads (relay, late-wait,
+/// value-wait, frame pacer).
+pub(crate) fn sync_thread() {
+    if let Some(start) = ON_SYNC_THREAD.get() {
+        start();
+    } else {
+        frame_thread();
+    }
+}
+
+/// Called first by offload worker threads that should run on secondary cores
+/// when available.
+#[allow(dead_code)]
+pub(crate) fn offload_thread() {
+    if let Some(start) = ON_OFFLOAD_THREAD.get() {
+        start();
+    } else {
+        frame_thread();
+    }
+}
+
+/// Called first by low-priority background threads (pipeline compiles, blob
+/// writer, COM reaper, caption).
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();
     }
 }
@@ -5717,7 +5778,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    frame_thread();
+    sync_thread();
     loop {
         {
             let mut line = line();
@@ -5805,7 +5866,7 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
-    frame_thread();
+    sync_thread();
     let Some(host) = host() else {
         return;
     };
@@ -13268,6 +13329,7 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
+                    background_thread();
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {

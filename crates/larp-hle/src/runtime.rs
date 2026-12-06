@@ -181,22 +181,25 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Gives the process the console's millisecond timers, opts out of Windows 11
+/// power/EcoQoS throttling, requests 0.5 ms NT timer resolution, and elevates
+/// the process priority class (configurable via `LARP_PRIORITY`: `high`
+/// [default], `above_normal`, `normal`/`off`) so background OS activity does
+/// not preempt latency-critical game threads. Process-wide, for the whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS,
+        NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
     };
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            | PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
@@ -209,4 +212,47 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+
+    // Request 0.5 ms system timer resolution (5000 x 100 ns) when available so
+    // short sleeps and waits do not round to 1-2 ms boundaries.
+    let mut actual_100ns = 0u32;
+    let nt_name: [u16; 10] = [
+        b'n' as u16, b't' as u16, b'd' as u16, b'l' as u16, b'l' as u16,
+        b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    // SAFETY: `ntdll.dll` is always loaded in every Windows process.
+    let nt_ok = unsafe {
+        let ntdll = GetModuleHandleW(nt_name.as_ptr());
+        if let Some(proc) = (!ntdll.is_null())
+            .then(|| GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast()))
+            .flatten()
+        {
+            type NtSetTimerResolution = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+            let f: NtSetTimerResolution = std::mem::transmute(proc);
+            f(5_000, 1, &mut actual_100ns) == 0
+        } else {
+            false
+        }
+    };
+
+    let prio_env = std::env::var("LARP_PRIORITY").ok();
+    let (prio_name, prio_class) = match prio_env.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("normal" | "off" | "0") => ("normal", Some(NORMAL_PRIORITY_CLASS)),
+        Some("high") => ("high", Some(HIGH_PRIORITY_CLASS)),
+        Some("above_normal" | "above") | None => ("above_normal", Some(ABOVE_NORMAL_PRIORITY_CLASS)),
+        Some(other) => {
+            tracing::warn!("scheduler: LARP_PRIORITY={other} is not high, above_normal, or normal; above_normal is used");
+            ("above_normal", Some(ABOVE_NORMAL_PRIORITY_CLASS))
+        }
+    };
+    let prio_ok = prio_class.is_some_and(|class| {
+        // SAFETY: plain process priority change on current process.
+        unsafe { SetPriorityClass(GetCurrentProcess(), class) != 0 }
+    });
+    tracing::info!(
+        priority = prio_name,
+        priority_applied = prio_ok,
+        timer_us = if nt_ok { actual_100ns / 10 } else { 1000 },
+        "scheduler: process priority, EcoQoS opt-out, and high-resolution timers active"
+    );
 }
