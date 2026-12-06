@@ -614,6 +614,84 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) if args.len() == 3 => {
+                // Fold exact `dx.op.binary.i32(UMin = 40, a, b)` identities
+                // (eliminates redundant `Shader::op` bounds clamps on constant,
+                // already-clamped, shifted-clamped, or bit-masked offsets).
+                if self.funcs[f as usize].name == "dx.op.binary.i32"
+                    && self.int_k(args[0]).is_some_and(|k| k.1 == 40)
+                {
+                    let (a, b) = (args[1], args[2]);
+                    let (ka, kb) = (self.int_k(a).map(|k| k.1 as u32), self.int_k(b).map(|k| k.1 as u32));
+                    if let (Some(x), Some(y)) = (ka, kb) {
+                        return Some(self.k(ty, 32, u64::from(x.min(y))));
+                    }
+                    if a == b {
+                        return Some(a);
+                    }
+                    let (val, bound) = match (ka, kb) {
+                        (_, Some(c)) => (a, c),
+                        (Some(c), _) => (b, c),
+                        (None, None) => return None,
+                    };
+                    if bound == 0 {
+                        return Some(self.k(ty, 32, 0));
+                    }
+                    if bound == u32::MAX {
+                        return Some(val);
+                    }
+                    if let V::Inst(vi) = val {
+                        match &self.insts[vi as usize].op {
+                            // UMin(UMin(x, c1), c2) -> UMin(x, c1) when c1 <= c2
+                            Op::Call(f2, args2)
+                                if args2.len() == 3
+                                    && self.funcs[*f2 as usize].name == "dx.op.binary.i32"
+                                    && self.int_k(args2[0]).is_some_and(|k| k.1 == 40) =>
+                            {
+                                let c1 = self
+                                    .int_k(args2[2])
+                                    .or_else(|| self.int_k(args2[1]))
+                                    .map(|k| k.1 as u32);
+                                if let Some(c1) = c1
+                                    && c1 <= bound
+                                {
+                                    return Some(val);
+                                }
+                            }
+                            // UMin(And(x, mask), bound) -> And(x, mask) when mask <= bound
+                            Op::Bin(Bin::And, x, y) => {
+                                let m = self.int_k(*y).or_else(|| self.int_k(*x)).map(|k| k.1 as u32);
+                                if m.is_some_and(|m| m <= bound) {
+                                    return Some(val);
+                                }
+                            }
+                            // UMin(Shl(UMin(x, c1), s), bound) -> Shl(...) when (c1 << s) <= bound
+                            Op::Bin(Bin::Shl, x, s) => {
+                                if let Some((_, shift)) = self.int_k(*s)
+                                    && shift < 32
+                                    && let V::Inst(xi) = *x
+                                    && let Op::Call(f2, args2) = &self.insts[xi as usize].op
+                                    && args2.len() == 3
+                                    && self.funcs[*f2 as usize].name == "dx.op.binary.i32"
+                                    && self.int_k(args2[0]).is_some_and(|k| k.1 == 40)
+                                {
+                                    let c1 = self
+                                        .int_k(args2[2])
+                                        .or_else(|| self.int_k(args2[1]))
+                                        .map(|k| k.1 as u32);
+                                    if let Some(c1) = c1
+                                        && (u64::from(c1) << shift) <= u64::from(bound)
+                                    {
+                                        return Some(val);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
