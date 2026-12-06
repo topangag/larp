@@ -1021,13 +1021,15 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_BYTE_BUDGET: usize = 128 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        // Still offload COM Release() / heap frees to `larp-reaper` even when
+        // no submission is currently in flight (e.g. `shadow::let_go_idle`).
+        reap_now(bytes, object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -1041,7 +1043,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(128);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
@@ -1099,28 +1101,38 @@ fn bury(finished: u64) {
     if release_done.is_empty() {
         return;
     }
-    let batch_bytes = release_done
-        .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
+        let queued = REAPER_BYTES.load(Ordering::Relaxed);
+        let room = REAPER_BYTE_BUDGET.saturating_sub(queued);
+        let mut offload = Vec::new();
+        let mut inline = Vec::new();
+        let mut offload_bytes = 0usize;
+        for entry in release_done {
+            let b = entry.1;
+            if offload_bytes.saturating_add(b) <= room {
+                offload_bytes = offload_bytes.saturating_add(b);
+                offload.push(entry);
+            } else {
+                inline.push(entry);
+            }
+        }
+        if !offload.is_empty() {
+            REAPER_BYTES.fetch_add(offload_bytes, Ordering::Relaxed);
             if let Err(
                 std::sync::mpsc::TrySendError::Full((bytes, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
+            ) = tx.try_send((offload_bytes, offload))
             {
                 if bytes != 0 {
                     REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                 }
                 drop(batch);
             }
-            return;
         }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+        drop(inline);
+        return;
     }
     drop(release_done);
 }
@@ -1294,6 +1306,17 @@ pub(crate) fn log_removal_context() {
 /// detiling), then waiting for the GPU.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Cumulative monotonic submission prep (0) and GPU-wait (1) microseconds,
+/// never reset by the 1-second frame meter, for per-frame spike attribution.
+static TOTAL_SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+#[inline]
+fn record_submission_us(kind: usize, us: u64) {
+    SUBMISSION_US[kind].fetch_add(us, Ordering::Relaxed);
+    TOTAL_SUBMISSION_US[kind].fetch_add(us, Ordering::Relaxed);
+}
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -5842,7 +5865,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
-    SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    record_submission_us(1, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -9855,7 +9878,7 @@ impl Host {
                     l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
                 })
                 .collect();
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            record_submission_us(0, (prepared - started).saturating_sub(settled).as_micros() as u64);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -9982,8 +10005,8 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        record_submission_us(0, (prepared - started).as_micros() as u64);
+        record_submission_us(1, gpu.as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -12923,6 +12946,66 @@ impl Plots {
     }
 }
 
+/// Per-frame spike attribution threshold in microseconds (`LARP_SPIKE_MS`,
+/// default 150 ms; `0` disables). When two consecutive presents are at least
+/// this far apart, `Meter::frame` logs a breakdown of CPU prep, GPU wait,
+/// Present duration, lock waits, VM commit/decommit time, page faults, RAM,
+/// and active `stall::Doing` waits.
+fn spike_threshold_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        let ms = std::env::var("LARP_SPIKE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(150);
+        ms.saturating_mul(1000)
+    })
+}
+
+/// Process page-fault count, working set bytes, and commit (pagefile) bytes.
+fn process_memory_snapshot() -> (u32, u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.PageFaultCount, c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SpikeCounters {
+    prep_us: u64,
+    gpu_us: u64,
+    guards_us: u64,
+    journal_us: u64,
+    wc_vm_ns: u64,
+    pager_vm_ns: u64,
+    page_faults: u32,
+}
+
+impl SpikeCounters {
+    fn capture() -> (Self, u64, u64) {
+        let [guards_us, journal_us] = crate::watch::total_lock_wait_us();
+        let (page_faults, ws_bytes, commit_bytes) = process_memory_snapshot();
+        (
+            Self {
+                prep_us: TOTAL_SUBMISSION_US[0].load(Ordering::Relaxed),
+                gpu_us: TOTAL_SUBMISSION_US[1].load(Ordering::Relaxed),
+                guards_us,
+                journal_us,
+                wc_vm_ns: crate::wcdemand::total_vm_ns(),
+                pager_vm_ns: crate::pager::total_vm_ns(),
+                page_faults,
+            },
+            ws_bytes,
+            commit_bytes,
+        )
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -12937,6 +13020,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// Snapshot of cumulative counters at the previous present, for spike attribution.
+    spike_prev: SpikeCounters,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -12945,6 +13030,7 @@ struct Meter {
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
+        let spike_prev = if spike_threshold_us() > 0 { SpikeCounters::capture().0 } else { SpikeCounters::default() };
         Meter {
             since: now,
             frames: 0,
@@ -12954,6 +13040,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            spike_prev,
             caption: None,
             plots: Plots::new(),
         }
@@ -12992,11 +13079,49 @@ impl Meter {
         self.intervals = times;
     }
 
-    /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    /// Counts a presented frame. `present_us` is the time spent in the swap
+    /// chain `Present` / DLSS-FG present call itself.
+    fn frame(&mut self, hwnd: HWND, present_us: u64) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let gap_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(gap_us);
+            let threshold = spike_threshold_us();
+            if threshold > 0 {
+                let (cur, ws_bytes, commit_bytes) = SpikeCounters::capture();
+                if u64::from(gap_us) >= threshold {
+                    let prev = self.spike_prev;
+                    let prep_ms = cur.prep_us.saturating_sub(prev.prep_us) as f64 / 1e3;
+                    let gpu_ms = cur.gpu_us.saturating_sub(prev.gpu_us) as f64 / 1e3;
+                    let guards_ms = cur.guards_us.saturating_sub(prev.guards_us) as f64 / 1e3;
+                    let journal_ms = cur.journal_us.saturating_sub(prev.journal_us) as f64 / 1e3;
+                    let wc_vm_ms = cur.wc_vm_ns.saturating_sub(prev.wc_vm_ns) as f64 / 1e6;
+                    let pager_vm_ms = cur.pager_vm_ns.saturating_sub(prev.pager_vm_ns) as f64 / 1e6;
+                    let d_faults = cur.page_faults.wrapping_sub(prev.page_faults);
+                    let avail_mb = available_physical_ram().map_or(0, |b| b >> 20);
+                    let waits = crate::stall::active_summary();
+                    tracing::warn!(
+                        target: "larp_gpu::spike",
+                        "frame spike {:.1} ms (present {:.1}, prep {:.1}, gpu {:.1}, guards {:.1}, journal {:.1}, wc_vm {:.1}, pager_vm {:.1} ms; faults +{}, ws {} MiB, commit {} MiB, avail {} MiB; waits: {})",
+                        f64::from(gap_us) / 1e3,
+                        present_us as f64 / 1e3,
+                        prep_ms,
+                        gpu_ms,
+                        guards_ms,
+                        journal_ms,
+                        wc_vm_ms,
+                        pager_vm_ms,
+                        d_faults,
+                        ws_bytes >> 20,
+                        commit_bytes >> 20,
+                        avail_mb,
+                        waits,
+                    );
+                }
+                self.spike_prev = cur;
+            }
+        } else if spike_threshold_us() > 0 {
+            self.spike_prev = SpikeCounters::capture().0;
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13455,11 +13580,12 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
-        if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
-        {
-            p.meter.frame(p.hwnd);
-            return Some(false);
+        if !streamline {
+            let fg_called = std::time::Instant::now();
+            if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+                p.meter.frame(p.hwnd, fg_called.elapsed().as_micros() as u64);
+                return Some(false);
+            }
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -13566,7 +13692,7 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            {
+            let present_us = {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
@@ -13576,11 +13702,13 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                let elapsed = called.elapsed();
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, elapsed);
                 }
-            }
-            p.meter.frame(p.hwnd);
+                elapsed.as_micros() as u64
+            };
+            p.meter.frame(p.hwnd, present_us);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

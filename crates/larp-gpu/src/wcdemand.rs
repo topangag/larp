@@ -99,11 +99,19 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
     live.insert(at, len);
+    // Release `LIVE` before `VirtualAlloc(MEM_COMMIT)` so other allocating or
+    // freeing threads are not blocked behind kernel VAD / commit latency.
+    // Because `(at, len)` is already recorded in `LIVE`, any concurrent
+    // `freeing()` on a neighbouring allocation will not decommit pages
+    // overlapping `[from, to)`.
+    drop(live);
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
     let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    let elapsed_ns = started.elapsed().as_nanos() as u64;
+    COUNTS[COMMIT_NS].fetch_add(elapsed_ns, Relaxed);
+    TOTAL_VM_NS.fetch_add(elapsed_ns, Relaxed);
     COUNTS[COMMITS].fetch_add(1, Relaxed);
     if done.is_null() {
         let error = std::io::Error::last_os_error();
@@ -139,9 +147,19 @@ pub fn freeing(allocator: usize, at: usize) {
         // allocation reaches; the allocator has not freed the range yet,
         // so none is handed it meanwhile.
         unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        let elapsed_ns = started.elapsed().as_nanos() as u64;
+        COUNTS[DECOMMIT_NS].fetch_add(elapsed_ns, Relaxed);
+        TOTAL_VM_NS.fetch_add(elapsed_ns, Relaxed);
         COUNTS[DECOMMITS].fetch_add(1, Relaxed);
     }
+}
+
+static TOTAL_VM_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative nanoseconds spent in `VirtualAlloc`/`VirtualFree` on the
+/// write-combined heap, for per-frame spike attribution.
+pub(crate) fn total_vm_ns() -> u64 {
+    TOTAL_VM_NS.load(Relaxed)
 }
 
 /// Bytes of the heap committed for live allocations now and at most (a

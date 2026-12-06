@@ -735,20 +735,75 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
+/// Adaptive snapshot-buffer pool cap based on available physical RAM so
+/// 16 GB hosts do not retain 512 MiB of idle snapshot vectors while paging.
+fn pool_budget_bytes(avail_phys: Option<u64>) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match avail_phys {
+        Some(avail) if avail < 2 * GIB => 128 << 20,
+        Some(avail) if avail < 4 * GIB => 256 << 20,
+        _ => 512 << 20,
+    }
+}
+
+static POOL_BUDGET_CACHE: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(512 << 20),
+];
+
+fn cached_pool_budget() -> usize {
+    let now = crate::host::now_ms();
+    let last = POOL_BUDGET_CACHE[0].load(Ordering::Relaxed);
+    if now >= last + 1000
+        && POOL_BUDGET_CACHE[0]
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let budget = pool_budget_bytes(crate::host::available_physical_ram()) as u64;
+        POOL_BUDGET_CACHE[1].store(budget, Ordering::Relaxed);
+        return budget as usize;
+    }
+    POOL_BUDGET_CACHE[1].load(Ordering::Relaxed) as usize
+}
+
+/// Trims `POOL` down to `budget` bytes (keeping at most 8 buffers, and at
+/// least the largest one unless `strict` is set and it exceeds `budget`).
+/// Evicted vectors are returned to be dropped outside the lock.
+fn trim_pool(pool: &mut Vec<Vec<u8>>, budget: usize, strict: bool) -> (Vec<Vec<u8>>, usize) {
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    let mut kept = Vec::with_capacity(pool.len().min(8));
+    let mut evicted = Vec::new();
+    let mut evicted_bytes = 0usize;
+    let mut total = 0usize;
+    for (seen, v) in pool.drain(..).enumerate() {
+        let cap = v.capacity();
+        let next = total.saturating_add(cap);
+        let keep = kept.len() < 8 && (next <= budget || (!strict && seen == 0));
+        if keep {
+            total = next;
+            kept.push(v);
+        } else {
+            evicted_bytes = evicted_bytes.saturating_add(cap);
+            evicted.push(v);
+        }
+    }
+    *pool = kept;
+    (evicted, evicted_bytes)
+}
+
+/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
+/// of those the largest one and the next ones up to the RAM-adaptive budget.
+/// Excess buffers are offloaded to `larp-reaper` outside the lock.
+fn give_back(v: Vec<u8>) {
+    let budget = cached_pool_budget();
+    let (evicted, evicted_bytes) = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        trim_pool(&mut pool, budget, false)
+    };
+    if !evicted.is_empty() {
+        crate::host::reap_now(evicted_bytes, evicted);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1578,6 +1633,31 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    // Bound per-sweep eviction so a RAM-pressure spike spreads COM/memory
+    // releases across 1-second sweeps instead of causing a single-frame storm.
+    const MAX_PER_SWEEP: usize = 16;
+    const MAX_BYTES_PER_SWEEP: u64 = 64 << 20;
+
+    let avail = crate::host::available_physical_ram();
+    let pool_budget = pool_budget_bytes(avail);
+    POOL_BUDGET_CACHE[0].store(crate::host::now_ms(), Ordering::Relaxed);
+    POOL_BUDGET_CACHE[1].store(pool_budget as u64, Ordering::Relaxed);
+    // Under low physical RAM, proactively trim idle snapshot buffers in `POOL`
+    // and free them asynchronously on `larp-reaper`.
+    if avail.is_some_and(|b| b < (4u64 << 30)) {
+        let (evicted, evicted_bytes) = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.is_empty() {
+                (Vec::new(), 0)
+            } else {
+                trim_pool(&mut pool, pool_budget, avail.is_some_and(|b| b < (2u64 << 30)))
+            }
+        };
+        if !evicted.is_empty() {
+            crate::host::reap_now(evicted_bytes, evicted);
+        }
+    }
+
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1585,24 +1665,31 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = crate::host::ram_idle_ms(avail);
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let mut chosen_bytes = 0u64;
+        let mut idle: Vec<(u64, u64)> = Vec::new();
+        for (key, s) in map.iter() {
+            // A window of memory the GPU owns holds its bytes alone: kept.
+            let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+            if !s.owned
+                && Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+            {
+                if !idle.is_empty()
+                    && (idle.len() >= MAX_PER_SWEEP
+                        || chosen_bytes.saturating_add(s.len) > MAX_BYTES_PER_SWEEP)
+                {
+                    break;
+                }
+                chosen_bytes = chosen_bytes.saturating_add(s.len);
+                idle.push(*key);
+            }
+        }
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
@@ -3601,7 +3688,8 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::descriptor::stage::changed(start, told);
     }
     for shadow in stale {
-        crate::host::retire(shadow);
+        let len = shadow.len as usize;
+        crate::host::retire_release(len, shadow);
     }
     if take.is_some() {
         let windows = {
@@ -3636,7 +3724,8 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        let len = shadow.len as usize;
+        crate::host::retire_release(len, shadow);
     }
 }
 
@@ -3733,7 +3822,8 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+        let len = shadow.len as usize;
+        crate::host::retire_release(len, shadow);
     }
     any
 }
@@ -5151,5 +5241,40 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod pool_budget_tests {
+    use super::*;
+
+    #[test]
+    fn pool_budget_scales_with_available_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(pool_budget_bytes(Some(1 * GIB)), 128 << 20);
+        assert_eq!(pool_budget_bytes(Some(3 * GIB)), 256 << 20);
+        assert_eq!(pool_budget_bytes(Some(8 * GIB)), 512 << 20);
+        assert_eq!(pool_budget_bytes(None), 512 << 20);
+    }
+
+    #[test]
+    fn trim_pool_evicts_excess_cleanly() {
+        let mut pool = vec![
+            Vec::with_capacity(64),
+            Vec::with_capacity(128),
+            Vec::with_capacity(96),
+            Vec::with_capacity(32),
+        ];
+        // Non-strict keeps largest (128) + next that fit within 200 -> 128 + 64 = 192.
+        let (evicted, bytes) = trim_pool(&mut pool, 200, false);
+        assert_eq!(pool.iter().map(Vec::capacity).collect::<Vec<_>>(), vec![128, 64]);
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(bytes, 96 + 32);
+
+        // Strict trims even the largest if it exceeds budget.
+        let (evicted2, bytes2) = trim_pool(&mut pool, 80, true);
+        assert_eq!(pool.iter().map(Vec::capacity).collect::<Vec<_>>(), vec![64]);
+        assert_eq!(evicted2.len(), 1);
+        assert_eq!(bytes2, 128);
     }
 }

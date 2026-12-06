@@ -491,7 +491,10 @@ fn hot() -> Option<std::time::Duration> {
         let ms = match given {
             Some(ms) => ms,
             None if crate::host::on_wine() => 20.0,
-            None => 0.0,
+            // Default to 12 ms on native Windows too: eliminates streaming
+            // write-fault + 32-core VirtualProtect TLB shootdown storms while
+            // staying below one 60 fps frame (`LARP_GUARD_HOT=0` disables).
+            None => 12.0,
         };
         let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
         tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
@@ -575,6 +578,7 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
             let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            LOCK_WAIT_TOTAL_US[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -596,6 +600,7 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
             let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            LOCK_WAIT_TOTAL_US[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -611,6 +616,17 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
 /// 100 us or more.
 pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Cumulative microseconds waited on the guards (0) and journal (1) locks,
+/// never reset, for per-frame spike attribution.
+static LOCK_WAIT_TOTAL_US: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn total_lock_wait_us() -> [u64; 2] {
+    [
+        LOCK_WAIT_TOTAL_US[0].load(std::sync::atomic::Ordering::Relaxed),
+        LOCK_WAIT_TOTAL_US[1].load(std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
 /// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
 /// guards, 1 the journal) when it is not free at once.
 fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
@@ -624,6 +640,7 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
             let g = lock.lock().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+            LOCK_WAIT_TOTAL_US[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {
                 LOCK_WAITS[2 + which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
