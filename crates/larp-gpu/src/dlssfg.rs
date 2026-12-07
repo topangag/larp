@@ -1288,7 +1288,12 @@ impl Presenting {
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        if self.retiring.iter().any(|(value, _)| *value <= finished) {
+            let (keep, done): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut self.retiring).into_iter().partition(|(value, _)| *value > finished);
+            self.retiring = keep;
+            crate::host::reap_now(0, done);
+        }
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -2025,10 +2030,14 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        // Outlier-clamped EMA on top of `clamp_step`: a single long hitch does
+        // not double `interval` and break generated-frame pacing for subsequent
+        // frames, while real framerate changes still converge within ~6 frames.
+        let clamped = clamp_step(p.step);
+        let lo = (p.interval / 2).max(Duration::from_millis(4));
+        let hi = (p.interval * 2).min(Duration::from_millis(160));
+        let step = clamped.clamp(lo, hi);
+        p.interval = (p.interval * 3 + step) / 4;
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.

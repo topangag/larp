@@ -395,3 +395,34 @@ pub(crate) fn say(why: &str) {
         tracing::warn!("  stall: {line}");
     }
 }
+
+/// Non-blocking snapshot of threads currently waiting in a [`Doing`] state,
+/// for per-frame spike attribution (`LARP_SPIKE_MS`). Returns `"none"` if no
+/// tracked thread is blocked right now.
+pub(crate) fn active_summary() -> String {
+    let now = now_ms();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let mut parts: Vec<String> = Vec::new();
+    for s in &SLOT[..taken] {
+        let what = Doing::from(s.what.load(Relaxed));
+        if matches!(what, Doing::Nothing | Doing::Idle) {
+            continue;
+        }
+        let thread = s.thread.load(Relaxed);
+        let ms = now.saturating_sub(s.since.load(Relaxed));
+        let name = name_of(thread);
+        if name.is_empty() {
+            parts.push(format!("tid{thread}:{what:?}({ms}ms)"));
+        } else {
+            parts.push(format!("{name}:{what:?}({ms}ms)"));
+        }
+        if parts.len() >= 6 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}

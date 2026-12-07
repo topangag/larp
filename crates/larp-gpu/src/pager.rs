@@ -517,7 +517,9 @@ impl State {
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let elapsed_ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, elapsed_ns);
+        TOTAL_SYSTEM_NS.fetch_add(elapsed_ns, Relaxed);
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -544,7 +546,9 @@ impl State {
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let elapsed_ns = started.elapsed().as_nanos() as u64;
+        add(SYSTEM_NS, elapsed_ns);
+        TOTAL_SYSTEM_NS.fetch_add(elapsed_ns, Relaxed);
         if !done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -971,9 +975,16 @@ const IN_FLIGHT_NS: usize = 26;
 const COUNTS: usize = 27;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+static TOTAL_SYSTEM_NS: AtomicU64 = AtomicU64::new(0);
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative nanoseconds spent in arena `VirtualAlloc`/`VirtualFree`, for
+/// per-frame spike attribution.
+pub(crate) fn total_vm_ns() -> u64 {
+    TOTAL_SYSTEM_NS.load(Relaxed)
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
