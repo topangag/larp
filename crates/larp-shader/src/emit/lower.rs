@@ -346,9 +346,13 @@ struct Lower<'a> {
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
-    /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
-    /// IR block whether every lane runs it (exchanges need both halves there).
+    /// With `wave == 32` and `crosses`: the first of the exchange dwords,
+    /// whether the group has no upper half (32 threads or fewer), and per IR
+    /// block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Dwords per console wave in `exchange` (`4` when TGSM room permits so
+    /// two-dword exchanges take 2 barriers instead of 4, else `2`).
+    exchange_stride: u32,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -2439,6 +2443,7 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_stride: u32 = 2;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -2577,11 +2582,21 @@ impl<'a> Lower<'a> {
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
-                                // (none for host waves on their own, which exchange nothing)
+                                // numbers go through exchange dwords past the program's LDS
+                                // (none for host waves on their own, which exchange nothing).
+                                // Prefer 4 dwords/console-wave when within D3D12's 32 KiB TGSM
+                                // budget (leaving headroom for `halves` and `gone_slot`) so
+                                // guarded `v_readfirstlane_b32` exchanges `(has, mine)` in 2
+                                // workgroup barriers instead of 4.
+                                let waves = group.div_ceil(64);
+                                exchange_stride = if !own_barriers && group > 32 && s.lds_dwords + 4 * waves + 64 <= 8192 {
+                                    4
+                                } else {
+                                    2
+                                };
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers {
-                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                    s.lds_dwords += exchange_stride * waves;
                                 }
                                 // by hash: a dword for each lane read of the block that has
                                 // the most, per console wave
@@ -2760,6 +2775,7 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
+            exchange_stride,
             clane: None,
             pair: None,
             halves,
@@ -3296,8 +3312,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_two(self.cur, r_lo, r_hi);
             let c = self.cur;
             let d0 = self
                 .s
@@ -4154,18 +4169,21 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        // Compute the non-power-of-two modulo (`page % 4095`) only inside the
+        // cold fault-logging branch instead of on 100% of memory accesses.
+        let bc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(bc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(bc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(bc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            bc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -4745,23 +4763,10 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
-    /// the compare and select DXIL specifies gives either zero.
+    /// The hardware's maximum (`max`) or minimum of two floats via native DXIL
+    /// `FMax`/`FMin` (1 hardware `FMNMX` instruction, skipping NaNs as RDNA2 does).
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
+        self.binary(if max { 35 } else { 36 }, a, b)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -4795,6 +4800,11 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if rtz {
+            // Native DXIL `legacyF32ToF16` (opcode 130): 1 hardware `F2FP`
+            // instruction on NVIDIA/AMD/WARP (all round toward zero per D3D).
+            return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -4912,22 +4922,12 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
-    /// The median of three. With a NaN among them the hardware gives the
-    /// minimum of the three instead (the host's minimum skips NaNs, so that
-    /// is the smallest number among them).
+    /// The median of three via 4 hardware `FMin`/`FMax` instructions.
     fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
-        let median = self.binary(35, lo, t);
-        let least = self.binary(36, lo, third);
-        let nan_a = self.is_nan_f32(a);
-        let nan_b = self.is_nan_f32(b);
-        let nan_3 = self.is_nan_f32(third);
-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
-        self.s.m.select(c, nan, least, median)
+        self.binary(35, lo, t)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -5203,7 +5203,7 @@ impl<'a> Lower<'a> {
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
-        let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
+        let Some((slot, small)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b)) else {
             let z = self.s.m.i32(0);
             return (mine, z);
         };
@@ -5220,7 +5220,7 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
+        // the exchange dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
@@ -5241,8 +5241,50 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// Exchanges two per-half dwords `(a, b)` in a single pair of `group_sync`
+    /// barriers when 4 exchange dwords per console wave are available (halves
+    /// barrier count on guarded `v_readfirstlane_b32` and 64-bit exchanges).
+    fn exchange_halves_two(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
+        let Some((slot, small)) = self.exchange.as_ref().map(|(s, sm, _)| (*s, *sm)) else {
+            let z = self.s.m.i32(0);
+            return ((a, z), (b, z));
+        };
+        if small || self.local || self.exchange_stride < 4 {
+            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+        }
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let idx_a = self.s.m.bin(at, Bin::Add, pair, half);
+        let two = self.s.m.i32(2);
+        let idx_b = self.s.m.bin(at, Bin::Add, idx_a, two);
+        let lds = self.s.lds();
+        let pa = self.s.m.element(at, lds, idx_a);
+        let pb = self.s.m.element(at, lds, idx_b);
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let three = self.s.m.i32(3);
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k2 = self.s.m.bin(at, Bin::Add, pair, two);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let p0 = self.s.m.element(at, lds, pair);
+        let p1 = self.s.m.element(at, lds, k1);
+        let p2 = self.s.m.element(at, lds, k2);
+        let p3 = self.s.m.element(at, lds, k3);
+        let lo_a = self.s.m.load(at, p0);
+        let hi_a = self.s.m.load(at, p1);
+        let lo_b = self.s.m.load(at, p2);
+        let hi_b = self.s.m.load(at, p3);
+        self.group_sync(at);
+        ((lo_a, hi_a), (lo_b, hi_b))
+    }
+
+    /// The first of the exchange dwords of this thread's console wave (made in
+    /// the entry block): a group of several console waves has `exchange_stride`
+    /// (2 or 4) dwords for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -5251,10 +5293,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = self.s.m.i32(if self.exchange_stride == 4 { 2 } else { 1 });
+        let off = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, off);
         self.pair = Some(v);
         v
     }
@@ -10316,11 +10358,7 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
-                    "v_mac_f32" => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
-                    }
+                    "v_fmac_f32" | "v_mac_f32" => self.fmad(a, bb, acc),
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -10330,12 +10368,12 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                let r = if name == "v_mad_legacy_f32" {
+                    let m = self.legacy_mul(inst, a, bb);
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    self.fmad(a, bb, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -10817,8 +10855,7 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves_two(c, has, mine);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
