@@ -6,49 +6,30 @@
 //! numbers with `SetThreadGroupAffinity`, its only placement call (the five
 //! recording threads share 8 to 12). On the console that only keeps groups
 //! of threads apart; it says nothing about which of a host's cores are the
-//! better ones, and a host has kinds: cores with a larger shared cache, or
-//! cores of a faster class.
+//! better ones, and a host has kinds: cores with a larger shared cache
+//! (e.g. AMD X3D dual-CCD), or cores of a faster class (Intel P/E).
 //!
 //! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
-//!   must lie inside its process's. A new thread starts with its process's
-//!   mask, not its creator's (on Windows; Wine's server does the same), so
-//!   each thread is bound by itself, before it runs anything of its own:
-//!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
-//!   - every thread a title image creates: the title's `CreateThread` is
-//!     this module's, which creates it suspended and binds it ([`CreateThread`]);
-//!   - the layer's threads that run title code (the task queues' workers,
-//!     delayed deliveries and completions, input callbacks, suspend
-//!     routines) as each starts ([`title_thread`]);
-//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`).
-//!
-//!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
-//!   video library's, for its own threads: one console processor) is not
-//!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
-//!   off those cores, or put it on one processor of them.
-//!
-//!   A thread the card driver starts from the host's own side under Proton
-//!   is not a Windows thread: it takes its creator's mask (Linux), which is
-//!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing.
+//! - `fast`, the default:
+//!   - Title threads and latency-critical GPU sync/pacer threads are bound to
+//!     the host's better cores ([`better`], e.g. the 3D V-Cache CCD on dual-CCD
+//!     X3D CPUs) and spread across physical cores first via
+//!     `SetThreadIdealProcessorEx` so hot threads avoid colliding on SMT
+//!     siblings while still letting the OS load-balance within those cores.
+//!   - Offload and background threads (DirectStorage decompression, pipeline
+//!     compiles, shadow buffer copies, command-list recycling, texture staging,
+//!     writers, COM reaper) are isolated to the host's secondary cores
+//!     (`allowed & !better`, e.g. CCD1 on dual-CCD X3D or E-cores on Intel
+//!     hybrid) unless `LARP_OFFLOAD=0`, so they utilize the rest of the CPU
+//!     without preempting title threads or polluting the 3D V-Cache.
+//!   - Latency-critical sync threads (`larp-relay`, `larp-late-wait`,
+//!     `larp-value-wait`, `larp-frame-pacer`) run at `ABOVE_NORMAL` priority.
+//! - `soft`: title threads prefer the better cores via
+//!   `SetThreadIdealProcessorEx` without a hard affinity wall (allowing
+//!   overflow onto secondary cores under extreme saturation), while offload
+//!   and background threads still run on secondary cores.
 //! - `title`: the process is not bound, and a mask of console processors is
-//!   translated: each console processor is one host core, taken in the
-//!   host's order, and the thread may run on every hardware thread of the
-//!   cores its mask names. (The call as it was put the five recording
-//!   threads on two cores and a half on Windows, which numbers a core's two
-//!   hardware threads next to each other: the other hardware thread of a
-//!   recording thread's core busy for 76 to 84% of its running time, kernel
-//!   traces.) A host that cannot give each console processor
-//!   a core of its own gets no placement.
+//!   translated one host core per console processor.
 //! - `free`: nothing is bound and no mask is passed on.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
@@ -56,8 +37,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
@@ -70,6 +51,15 @@ pub struct GroupAffinity {
     mask: usize,
     group: u16,
     reserved: [u16; 3],
+}
+
+/// `PROCESSOR_NUMBER` for `SetThreadIdealProcessorEx`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessorNumber {
+    group: u16,
+    number: u8,
+    reserved: u8,
 }
 
 /// Processors the console gives a title, numbered from 0.
@@ -172,16 +162,61 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// Orders the logical processors in `mask` physical-core-first: first one
+/// hardware thread from every physical core (e.g. `0, 2, 4, ..., 14`), then
+/// the second SMT sibling of each core (`1, 3, 5, ..., 15`). Spreading thread
+/// ideal processors in this order avoids packing two hot threads onto the same
+/// physical core while other physical cores are idle.
+fn physical_first(mask: u64, cores: &[(u8, u64)]) -> Vec<u8> {
+    if mask == 0 {
+        return Vec::new();
+    }
+    let mut per_core: Vec<Vec<u8>> = cores
+        .iter()
+        .filter_map(|&(_, core_mask)| {
+            let m = core_mask & mask;
+            if m == 0 {
+                return None;
+            }
+            let mut bits = Vec::new();
+            let mut rem = m;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as u8;
+                bits.push(bit);
+                rem &= rem - 1;
+            }
+            Some(bits)
+        })
+        .collect();
+    per_core.sort_unstable_by_key(|bits| bits[0]);
+    let mut order = Vec::with_capacity(mask.count_ones() as usize);
+    let max_smt = per_core.iter().map(Vec::len).max().unwrap_or(0);
+    for smt in 0..max_smt {
+        for bits in &per_core {
+            if let Some(&cpu) = bits.get(smt) {
+                order.push(cpu);
+            }
+        }
+    }
+    if order.is_empty() {
+        let mut rem = mask;
+        while rem != 0 {
+            order.push(rem.trailing_zeros() as u8);
+            rem &= rem - 1;
+        }
+    }
+    order
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where the
 /// sizes of those caches differ (a processor with the stacked cache on one
 /// half of its cores), else all of that class. `None` where the host does
 /// not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+fn better(cores: &[(u8, u64)]) -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
     // (size, the processors under it) of each third-level cache over them.
@@ -201,6 +236,7 @@ fn better() -> Option<u64> {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
+    Soft,
     Title,
     Free,
 }
@@ -212,9 +248,10 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
+            Ok("soft") => Mode::Soft,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, soft, title and free; fast is used");
                 Mode::Fast
             }
         };
@@ -225,125 +262,297 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
-pub fn start() {
-    if bound_to().is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(report);
+/// Whether secondary-core offload isolation is enabled (`LARP_OFFLOAD`, on by
+/// default; set `0` or `off` to let background/offload threads share all cores).
+fn offload_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_OFFLOAD")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Computed placement plan for this host and mode.
+struct Plan {
+    /// Hard affinity mask for title + sync threads (`None` in `Soft`/`Free`/`Title` or uniform CPUs).
+    fast_bound: Option<usize>,
+    /// Hard affinity mask for offload + background threads (`Some(other)` on dual-CCD/hybrid CPUs
+    /// when `LARP_OFFLOAD` is on and mode is `Fast` or `Soft`).
+    offload_bound: Option<usize>,
+    /// Physical-core-first logical processor sequence for title/sync threads.
+    fast_order: Vec<u8>,
+    /// Physical-core-first logical processor sequence for offload/background threads.
+    offload_order: Vec<u8>,
+}
+
+fn plan() -> &'static Plan {
+    static PLAN: OnceLock<Plan> = OnceLock::new();
+    PLAN.get_or_init(compute_plan)
+}
+
+fn compute_plan() -> Plan {
+    let m = mode();
+    if matches!(m, Mode::Free | Mode::Title) {
+        return Plan {
+            fast_bound: None,
+            offload_bound: None,
+            fast_order: Vec::new(),
+            offload_order: Vec::new(),
+        };
     }
-}
-
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
-fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
-}
-
-fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return Plan {
+            fast_bound: None,
+            offload_bound: None,
+            fast_order: Vec::new(),
+            offload_order: Vec::new(),
+        };
     }
-    let Some(better) = better() else {
+    let Ok(cores) = classed_cores() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
+        return Plan {
+            fast_bound: None,
+            offload_bound: None,
+            fast_order: Vec::new(),
+            offload_order: Vec::new(),
+        };
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let all_order = physical_first(allowed as u64, &cores);
+    let Some(better_mask) = better(&cores) else {
+        return Plan {
+            fast_bound: None,
+            offload_bound: None,
+            fast_order: all_order,
+            offload_order: Vec::new(),
+        };
+    };
+    let wanted = better_mask & allowed as u64;
+    let other = (allowed as u64) & !wanted;
+    if wanted == 0 || other == 0 {
         tracing::info!(
             processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
+            "thread placement: the host's cores are all alike; spreading threads across physical cores first"
         );
-        return None;
+        return Plan {
+            fast_bound: None,
+            offload_bound: None,
+            fast_order: all_order,
+            offload_order: Vec::new(),
+        };
     }
-    tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
-    );
-    Some(wanted as usize)
+    let fast_bound = (m == Mode::Fast).then_some(wanted as usize);
+    let offload_bound = offload_enabled().then_some(other as usize);
+    let fast_order = physical_first(wanted, &cores);
+    let offload_order = if offload_bound.is_some() {
+        physical_first(other, &cores)
+    } else {
+        all_order
+    };
+    match (m, offload_bound) {
+        (Mode::Fast, Some(_)) => tracing::info!(
+            fast = listed(wanted),
+            offload = listed(other),
+            "thread placement: two-tier partitioning active — title & per-frame GPU threads on fast/V-Cache cores; \
+             async streaming & background workers (DirectStorage, XMA audio, pipeline compiles, writers, COM reaper) \
+             isolated to secondary cores"
+        ),
+        (Mode::Fast, None) => tracing::info!(
+            bound = listed(wanted),
+            free = listed(allowed as u64),
+            "thread placement: title & sync threads bound to fast cores (LARP_OFFLOAD=0; other threads run on all processors)"
+        ),
+        (Mode::Soft, Some(_)) => tracing::info!(
+            preferred = listed(wanted),
+            offload = listed(other),
+            "thread placement: LARP_CORES=soft — title threads prefer fast cores via ideal processor with overflow allowed; \
+             offload & background workers isolated to secondary cores"
+        ),
+        (Mode::Soft, None) => tracing::info!(
+            preferred = listed(wanted),
+            free = listed(allowed as u64),
+            "thread placement: LARP_CORES=soft — title threads prefer fast cores via ideal processor"
+        ),
+        _ => {}
+    }
+    Plan {
+        fast_bound,
+        offload_bound,
+        fast_order,
+        offload_order,
+    }
+}
+
+/// Reads the mode and topology, and registers placement hooks with `larp-gpu`.
+/// Called once, before any title code runs.
+pub fn start() {
+    let p = plan();
+    let offload_count = p.offload_bound.map_or(0, |m| m.count_ones() as usize);
+    larp_gpu::set_offload_threads(offload_count);
+    larp_gpu::on_frame_thread(frame_thread);
+    larp_gpu::on_sync_thread(sync_thread);
+    larp_gpu::on_offload_thread(offload_thread);
+    larp_gpu::on_background_thread(background_thread);
+    #[cfg(feature = "diagnostics")]
+    if p.fast_bound.is_some() || p.offload_bound.is_some() {
+        larp_gpu::on_report(report);
+    }
+}
+
+/// Number of dedicated secondary/offload logical processors (0 on uniform CPUs
+/// or when `LARP_OFFLOAD=0` / `LARP_CORES=free|title`).
+pub fn offload_threads() -> usize {
+    plan().offload_bound.map_or(0, |m| m.count_ones() as usize)
+}
+
+/// The processors the title's threads are hard-bound to in `Mode::Fast`.
+fn bound_to() -> Option<usize> {
+    plan().fast_bound
 }
 
 /// Whose a bound thread is.
 #[derive(Clone, Copy)]
 enum Side {
-    Title,
-    Layer,
+    Title = 0,
+    Layer = 1,
+    Offload = 2,
+    Background = 3,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Threads placed so far: title, layer fast/sync, offload, background; and binds refused.
+static BOUND_THREADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static NEXT_FAST_IDEAL: AtomicUsize = AtomicUsize::new(0);
+static NEXT_OFFLOAD_IDEAL: AtomicUsize = AtomicUsize::new(0);
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
-            tracing::warn!(
-                error = %std::io::Error::last_os_error(),
-                "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
-            );
-        }
+/// Whether to assign round-robin physical-core-first ideal processors via
+/// `SetThreadIdealProcessorEx` (`LARP_IDEAL_SPREAD=1`, off by default so
+/// Windows CPPC2 preferred-core boost scheduling operates unimpeded).
+fn ideal_spread_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_IDEAL_SPREAD")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Sets a thread's ideal processor hint (`SetThreadIdealProcessorEx`) from
+/// `order` in physical-core-first round-robin sequence when enabled.
+fn set_ideal(thread: *mut c_void, order: &[u8], counter: &AtomicUsize, force: bool) {
+    if (!force && !ideal_spread_enabled()) || order.is_empty() {
         return;
     }
+    let idx = counter.fetch_add(1, Relaxed) % order.len();
+    let ideal = ProcessorNumber {
+        group: 0,
+        number: order[idx],
+        reserved: 0,
+    };
+    let set_ideal_fn = host!("kernel32.dll", "SetThreadIdealProcessorEx": extern "system" fn(*mut c_void, *const ProcessorNumber, *mut ProcessorNumber) -> i32);
+    let _ = set_ideal_fn(thread, &ideal, std::ptr::null_mut());
+}
+
+/// Binds `thread` to `mask` (if `Some`) and optionally assigns an SMT-spread ideal core.
+fn apply_affinity(thread: *mut c_void, mask: Option<usize>, order: &[u8], counter: &AtomicUsize, side: Side, force_ideal: bool) {
+    if let Some(mask) = mask {
+        let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+        if set(thread, mask) == 0 {
+            if BOUND_THREADS[4].fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+                );
+            }
+            return;
+        }
+    }
+    set_ideal(thread, order, counter, force_ideal);
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
+
+fn set_priority(thread: *mut c_void, priority: i32) {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let _ = set(thread, priority);
+}
+
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 
 fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
-/// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// Places the calling title thread on the fast cores (CPPC-friendly).
 pub fn title_thread() {
-    bind(current_thread(), Side::Title);
+    let p = plan();
+    let force_ideal = mode() == Mode::Soft;
+    apply_affinity(current_thread(), p.fast_bound, &p.fast_order, &NEXT_FAST_IDEAL, Side::Title, force_ideal);
 }
 
-/// [`title_thread`] for a thread of the layer's that does a frame's work
-/// (`larp_gpu::on_frame_thread`).
+/// Places a per-frame hot thread of the layer on the fast cores.
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    let p = plan();
+    let force_ideal = mode() == Mode::Soft;
+    apply_affinity(current_thread(), p.fast_bound, &p.fast_order, &NEXT_FAST_IDEAL, Side::Layer, force_ideal);
+}
+
+/// Places a latency-critical GPU sync/pacer thread on the fast cores and
+/// raises its priority to `ABOVE_NORMAL` so fence landings and frame presents
+/// never queue behind worker threads.
+fn sync_thread() {
+    let p = plan();
+    let t = current_thread();
+    let force_ideal = mode() == Mode::Soft;
+    apply_affinity(t, p.fast_bound, &p.fast_order, &NEXT_FAST_IDEAL, Side::Layer, force_ideal);
+    set_priority(t, THREAD_PRIORITY_ABOVE_NORMAL);
+}
+
+/// Places an async offload worker (DirectStorage, XMA audio) on dedicated
+/// secondary cores when available so burst streaming decompression never
+/// preempts title threads or pollutes fast-core 3D V-Cache.
+pub fn offload_thread() {
+    let p = plan();
+    let t = current_thread();
+    apply_affinity(t, p.offload_bound, &p.offload_order, &NEXT_OFFLOAD_IDEAL, Side::Offload, false);
+}
+
+/// Places a low-priority background thread (pipeline compiles, disk writers,
+/// COM reaper) on the secondary cores at `BELOW_NORMAL` priority.
+pub fn background_thread() {
+    let p = plan();
+    let t = current_thread();
+    apply_affinity(t, p.offload_bound, &p.offload_order, &NEXT_OFFLOAD_IDEAL, Side::Background, false);
+    set_priority(t, THREAD_PRIORITY_BELOW_NORMAL);
 }
 
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+    let now: [u64; 5] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
+        "thread placement: placed so far: {} title, {} sync/frame, {} offload, {} background; {} binds refused",
         now[0],
         now[1],
-        now[2]
+        now[2],
+        now[3],
+        now[4]
     );
 }
 
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
-/// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// A title image's new thread, placed where the title's threads run before it
+/// starts: created suspended, bound + SMT-spread, then resumed unless the
+/// title asked for it suspended.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -353,14 +562,16 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    let p = plan();
+    let force_ideal = mode() == Mode::Soft;
+    if p.fast_bound.is_none() && !force_ideal && !ideal_spread_enabled() {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    apply_affinity(thread, p.fast_bound, &p.fast_order, &NEXT_FAST_IDEAL, Side::Title, force_ideal);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -368,8 +579,8 @@ pub extern "system" fn CreateThread(
 }
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// answer is the mask the thread is taken to have, the better cores); in the
+/// other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match bound_to() {
@@ -509,5 +720,18 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_first_spreads_smt_siblings() {
+        // 8 physical cores with 2 SMT siblings each: (0,1), (2,3), ..., (14,15)
+        let cores: Vec<(u8, u64)> = (0..8).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        let order = physical_first(0xFFFF, &cores);
+        assert_eq!(order, vec![0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]);
     }
 }

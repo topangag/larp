@@ -125,7 +125,7 @@ static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
 /// How often the memory of a value wait a queue stands at is read.
-const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(250);
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
@@ -152,7 +152,9 @@ fn watch_values() {
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        std::thread::sleep(VALUE_WATCH);
+        // High-resolution 250 us wait (avoids Windows' 1-2 ms Sleep(1) floor
+        // without busy-spinning or preempting title threads).
+        crate::timing::sleep_short(VALUE_WATCH);
         // Without a wait for a lock a looker holds: it looks itself.
         let met = WAITING.try_lock().is_ok_and(|waiting| {
             waiting.iter().any(|&q| {
