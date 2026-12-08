@@ -62,6 +62,12 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+/// Grace period before releasing an extra empty system-memory heap (`Upload`,
+/// `ReadBack`, `Shared`). Stops bursty streaming frames from rapidly creating
+/// and destroying 128 MiB heaps (and triggering OS page-zeroing stutters),
+/// while still returning truly idle heaps on memory-constrained hosts.
+/// `Kind::Card` (VRAM) keeps immediate release.
+const PC_EMPTY_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,29 +91,36 @@ impl Kind {
     }
 }
 
-struct Heap {
-    heap: ID3D12Heap,
+struct Heap<H = ID3D12Heap> {
+    heap: H,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When this heap last became completely empty (`free_bytes == HEAP`), if so.
+    empty_since: Option<std::time::Instant>,
 }
 
-impl Heap {
+impl<H> Heap<H> {
     fn empty(&self) -> bool {
         self.free_bytes == HEAP
     }
 }
 
-#[derive(Default)]
-struct Pool {
+struct Pool<H = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
-    heaps: Vec<Option<Heap>>,
+    heaps: Vec<Option<Heap<H>>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
 }
+
+impl<H> Default for Pool<H> {
+    fn default() -> Self {
+        Self { heaps: Vec::new(), refused: false }
+    }
+}
 // SAFETY: D3D12 heaps are free-threaded.
-unsafe impl Send for Pool {}
+unsafe impl Send for Pool<ID3D12Heap> {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
@@ -115,6 +128,35 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
 ]);
+
+/// Serializes slow-path `CreateHeap(128 MiB)` per heap kind so concurrent
+/// callers that miss the fast path wait and re-check the newly installed
+/// 128 MiB heap instead of stampeding into duplicate 128 MiB creations.
+/// Lock ordering is strictly `MAKE_LOCK` -> `POOLS`; `POOLS` is never held
+/// across `CreateHeap` so `put_back` and fast-path `take` stay unblocked.
+static MAKE_LOCK: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
+
+fn try_take_locked<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, u64)> {
+    let fullest = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+            Some((h.free_bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free);
+    let (_, i, at, n) = fullest?;
+    let h = pool.heaps[i].as_mut()?;
+    h.free.remove(&at);
+    if n > len {
+        h.free.insert(at + len, n - len);
+    }
+    h.free_bytes -= len;
+    h.empty_since = None;
+    Some((h.heap.clone(), i, at))
+}
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -142,25 +184,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+        if let Some(hit) = try_take_locked(pool, len) {
+            return Some(hit);
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    let _making = MAKE_LOCK[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if let Some(hit) = try_take_locked(pool, len) {
+            return Some(hit);
         }
         if pool.refused {
             return None;
@@ -206,7 +242,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -228,37 +264,143 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+/// Indices of extra empty system-memory heaps whose idle hold has expired,
+/// releasing the oldest first while always preserving at least one empty spare.
+fn expired_extra_empty(
+    empty_since: impl IntoIterator<Item = (usize, Option<std::time::Instant>)>,
+    now: std::time::Instant,
+    hold: std::time::Duration,
+) -> Vec<usize> {
+    let mut empty: Vec<(usize, std::time::Instant)> = empty_since
+        .into_iter()
+        .filter_map(|(i, t)| t.map(|since| (i, since)))
+        .collect();
+    if empty.len() <= 1 {
+        return Vec::new();
+    }
+    empty.sort_by_key(|&(_, since)| since);
+    let max_release = empty.len() - 1;
+    empty
+        .into_iter()
+        .take(max_release)
+        .filter(|&(_, since)| now.saturating_duration_since(since) >= hold)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn take_expired_extra_empty<H>(
+    pool: &mut Pool<H>,
+    now: std::time::Instant,
+    hold: std::time::Duration,
+) -> Vec<Heap<H>> {
+    let empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+    if empty_count <= 1 {
+        return Vec::new();
+    }
+    let to_drop = expired_extra_empty(
+        pool.heaps.iter().enumerate().map(|(i, slot)| {
+            (i, slot.as_ref().filter(|h| h.empty()).and_then(|h| h.empty_since))
+        }),
+        now,
+        hold,
+    );
+    let mut out = Vec::with_capacity(to_drop.len());
+    for idx in to_drop {
+        if let Some(h) = pool.heaps[idx].take() {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn put_back_locked<H>(
+    pool: &mut Pool<H>,
+    is_card: bool,
+    heap: usize,
+    mut at: u64,
+    mut len: u64,
+    now: impl FnOnce() -> std::time::Instant,
+) -> Vec<Heap<H>> {
+    let Some(Some(h)) = pool.heaps.get_mut(heap) else { return Vec::new() };
+    h.free_bytes += len;
+    if let Some((&before, &n)) = h.free.range(..at).next_back()
+        && before + n == at
+    {
+        h.free.remove(&before);
+        at = before;
+        len += n;
+    }
+    if let Some(&n) = h.free.get(&(at + len)) {
+        h.free.remove(&(at + len));
+        len += n;
+    }
+    h.free.insert(at, len);
+    let became_empty = h.empty();
+    let mut now_fn = Some(now);
+    let mut cached_now = None;
+    let mut now = || *cached_now.get_or_insert_with(|| (now_fn.take().expect("evaluated at most once"))());
+    if became_empty {
+        h.empty_since.get_or_insert_with(&mut now);
+    }
+    if is_card {
+        let mut out = Vec::new();
+        if became_empty
+            && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+            && let Some(h) = pool.heaps[heap].take()
+        {
+            out.push(h);
+        }
+        out
+    } else {
+        let empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+        if empty_count > 1 {
+            take_expired_extra_empty(pool, now(), PC_EMPTY_HOLD)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Releases any extra empty system-memory heaps whose [`PC_EMPTY_HOLD`] grace
+/// period has expired, called periodically from `host::sweep` so idle systems
+/// reclaim extra 128 MiB heaps even when no further buffers are returned.
+/// Skips immediately if `POOLS` is contended.
+pub(crate) fn trim_idle() {
+    let released = {
+        let Ok(mut pools) = POOLS.try_lock() else { return };
+        let has_extra = pools[1..]
+            .iter()
+            .any(|p| p.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count() > 1);
+        if !has_extra {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut out = Vec::new();
+        for pool in &mut pools[1..] {
+            out.extend(take_expired_extra_empty(pool, now, PC_EMPTY_HOLD));
+        }
+        out
+    };
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+}
+
+/// A piece free again: joined with the free pieces beside it. A `Kind::Card`
+/// heap it leaves empty is released immediately unless it is its kind's spare;
+/// an extra empty system-memory heap is released once it has remained empty for
+/// [`PC_EMPTY_HOLD`] (by `put_back` or periodic [`trim_idle`]).
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    let is_card = kind == Kind::Card as usize;
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
-        }
+        put_back_locked(&mut pools[kind], is_card, heap, at, len, std::time::Instant::now)
     };
-    // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    // Dropped outside the lock: the host's release of the heap(s).
+    for h in released {
+        let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -463,4 +605,83 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn expired_extra_empty_keeps_spare_and_honors_hold() {
+        let hold = Duration::from_secs(60);
+        let base = Instant::now();
+        let now = base + Duration::from_secs(90);
+
+        // Single empty heap is always kept as the spare even if expired.
+        assert!(expired_extra_empty([(0, None), (1, Some(base))], now, hold).is_empty());
+
+        // Two empty heaps, neither expired yet -> keep both during bursts.
+        let fresh_a = now - Duration::from_secs(15);
+        let fresh_b = now - Duration::from_secs(1);
+        assert!(expired_extra_empty([(0, Some(fresh_a)), (1, Some(fresh_b))], now, hold).is_empty());
+
+        // Two empty heaps, oldest expired -> drop oldest, keep newest as spare.
+        let expired_a = now - Duration::from_secs(61);
+        assert_eq!(expired_extra_empty([(0, Some(fresh_b)), (2, Some(expired_a))], now, hold), vec![2]);
+
+        // Three empty heaps, all expired -> drop the two oldest, preserve the newest spare.
+        let t0 = now - Duration::from_secs(90);
+        let t1 = now - Duration::from_secs(75);
+        let t2 = now - Duration::from_secs(60);
+        assert_eq!(expired_extra_empty([(0, Some(t1)), (1, Some(t2)), (2, Some(t0))], now, hold), vec![2, 0]);
+    }
+
+    #[test]
+    fn idle_trim_reclaims_extra_empty_heaps_without_further_put_back() {
+        let base = Instant::now();
+        let piece = 16 << 20;
+        let make_heap = |id: u32| {
+            let mut free = BTreeMap::new();
+            free.insert(piece, HEAP - piece);
+            Heap { heap: id, free, free_bytes: HEAP - piece, empty_since: None }
+        };
+        let mut pool: Pool<u32> = Pool::default();
+        pool.heaps.push(Some(make_heap(1)));
+        pool.heaps.push(Some(make_heap(2)));
+
+        // Return the last piece of both heaps at t=0 and t=1: both become empty
+        // and stay retained during the 60s burst grace period.
+        assert!(put_back_locked(&mut pool, false, 0, 0, piece, || base).is_empty());
+        assert!(put_back_locked(&mut pool, false, 1, 0, piece, || base + Duration::from_secs(1)).is_empty());
+        assert_eq!(pool.heaps.iter().flatten().count(), 2);
+
+        // Before 60s, idle trim retains both heaps.
+        assert!(take_expired_extra_empty(&mut pool, base + Duration::from_secs(59), PC_EMPTY_HOLD).is_empty());
+        assert_eq!(pool.heaps.iter().flatten().count(), 2);
+
+        // At 60s with NO further put_back(), periodic trim reclaims the oldest
+        // empty heap (id=1) while keeping the newest empty heap (id=2) as spare.
+        let dropped = take_expired_extra_empty(&mut pool, base + Duration::from_secs(60), PC_EMPTY_HOLD);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].heap, 1);
+        assert!(pool.heaps[0].is_none());
+        assert!(pool.heaps[1].as_ref().is_some_and(|h| h.heap == 2 && h.empty()));
+
+        // Reusing a retained empty heap clears its empty_since timestamp so a
+        // later idle trim cannot drop it while in use.
+        let (id, slot, at) = try_take_locked(&mut pool, piece).expect("reuse spare");
+        assert_eq!((id, slot, at), (2, 1, 0));
+        assert!(pool.heaps[1].as_ref().unwrap().empty_since.is_none());
+        assert!(take_expired_extra_empty(&mut pool, base + Duration::from_secs(120), PC_EMPTY_HOLD).is_empty());
+
+        // Kind::Card keeps immediate release of extra empty heaps on put_back.
+        let mut card_pool: Pool<u32> = Pool::default();
+        card_pool.heaps.push(Some(make_heap(10)));
+        card_pool.heaps.push(Some(make_heap(11)));
+        assert!(put_back_locked(&mut card_pool, true, 0, 0, piece, || base).is_empty());
+        let card_dropped = put_back_locked(&mut card_pool, true, 1, 0, piece, || base);
+        assert_eq!(card_dropped.len(), 1);
+        assert_eq!(card_dropped[0].heap, 11);
+    }
 }

@@ -103,11 +103,14 @@ use crate::descriptor::View;
 
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
-/// bytes are read and detiled at the drain instead.
-const BOUND: u64 = 256 << 20;
+/// bytes are read and detiled at the drain instead. Bounded to 128 MiB (8
+/// arenas) so streaming bursts stay within a single extra 128 MiB upload heap.
+const BOUND: u64 = 128 << 20;
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+/// [`OWN_UPLOAD`] gets a buffer of its own. Sized to 16 MiB (matching
+/// `staging::ARENA` and dividing `heaps::HEAP = 128 MiB` evenly) to avoid
+/// 32 MiB external fragmentation and 128 MiB upload-heap churn.
+const ARENA: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;

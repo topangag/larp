@@ -135,8 +135,10 @@ const OWN: u64 = LARGE / 2;
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const UPLOAD: u64 = 32 << 20;
+/// [`OWN_UPLOAD`] gets a buffer of its own. Sized to 16 MiB (matching
+/// `staging::ARENA` and dividing `heaps::HEAP = 128 MiB` evenly) to avoid
+/// 32 MiB external fragmentation and 128 MiB upload-heap churn.
+const UPLOAD: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
