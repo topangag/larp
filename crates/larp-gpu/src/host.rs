@@ -7994,14 +7994,19 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut released_leases = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // outside `SMALL_LISTS` (allocator drop resets the allocator).
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    released_leases.push(l);
+                }
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
+        drop(released_leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -11195,7 +11200,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects: Vec<*const crate::bufobj::Object> = Vec::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -11203,9 +11208,11 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                let ptr = std::sync::Arc::as_ptr(object);
+                if sent_objects.contains(&ptr) {
                     continue;
                 }
+                sent_objects.push(ptr);
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -12834,10 +12841,13 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
-    /// For `crate::copyback`: the textures the list moved into a write
-    /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// For `crate::copyback`: visits the textures the list moved into a write
+    /// state since its reset without allocating a temporary `Vec`.
+    pub(crate) fn for_each_wrote(&self, mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>)) {
+        let d = self.deferred();
+        for (&k, c) in &d.wrote {
+            f(k, c);
+        }
     }
 
     /// For `crate::copyback`: records the list that runs behind the
@@ -12889,10 +12899,13 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: the readback objects' ranges the list
-    /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+    /// For `crate::copyback`: visits the readback objects' ranges the list
+    /// declared written since its reset without cloning the vector or its ranges.
+    pub(crate) fn for_each_readback_write(&self, mut f: impl FnMut(&crate::copyback::readbacks::Writes)) {
+        let d = self.deferred();
+        for w in &d.readbacks {
+            f(w);
+        }
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind

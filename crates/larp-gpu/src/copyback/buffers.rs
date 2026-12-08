@@ -451,13 +451,13 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
             return work;
         }
         for run in runs {
-            for (resource, copy) in run.wrote() {
+            run.for_each_wrote(|resource, copy| {
                 if let Some(k) = kepts.by_resource.get(&resource)
                     && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push((k.clone(), copy));
+                    work.push((k.clone(), copy.clone()));
                 }
-            }
+            });
         }
         !kepts.first.is_empty()
     };

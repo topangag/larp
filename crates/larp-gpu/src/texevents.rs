@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -672,8 +672,10 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; offload D3D12 Release() to
+        // `larp-reaper` so dropping large streamed textures does not stall the
+        // submitting or title threads.
+        crate::host::retire_release(bytes as usize, texture);
     }
 }
 
@@ -1090,7 +1092,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            Ok((cut, _)) => {
+                let r = then(q, cut);
+                sync_queue_flags(q);
+                return Some(r);
+            }
             Err(want) => want,
         }
     };
@@ -1104,16 +1110,31 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
+    sync_queue_flags(q);
     drop(g);
     drop(spare);
     Some(r)
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+static QUEUE_HAS_WORK: AtomicBool = AtomicBool::new(false);
+static OBJECTS_HAS_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Mirrors queue non-emptiness into `QUEUE_HAS_WORK` / `OBJECTS_HAS_WORK` while
+/// `QUEUE` is held so lock-free empty fast paths (`take`, `take_objects`) can
+/// never miss work added through any `with_queue` / `upload_then` caller.
+#[inline]
+fn sync_queue_flags(q: &Queue) {
+    QUEUE_HAS_WORK.store(!q.uploads.is_empty() || !q.mirrors.is_empty() || !q.unbind.is_empty(), Release);
+    OBJECTS_HAS_WORK.store(!q.objects.is_empty(), Release);
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Queue::default))
+    let q = g.get_or_insert_with(Queue::default);
+    let r = f(q);
+    sync_queue_flags(q);
+    r
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -3564,6 +3585,9 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
+    if !OBJECTS_HAS_WORK.load(Acquire) {
+        return Vec::new();
+    }
     with_queue(|q| std::mem::take(&mut q.objects))
 }
 
@@ -3627,6 +3651,9 @@ pub(crate) fn take() -> Option<Drained> {
             check(frame);
             mips::frame();
         }
+    }
+    if !QUEUE_HAS_WORK.load(Acquire) {
+        return None;
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -4906,5 +4933,61 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_hosted() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: 0,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: std::sync::atomic::AtomicU32::new(0),
+            left: AtomicBool::new(false),
+            entries: std::sync::atomic::AtomicU32::new(0),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    #[test]
+    fn release_unbind_only_sets_queue_has_work_and_is_drained_by_take() {
+        // Start from a clean queue.
+        let _ = take();
+        assert!(!QUEUE_HAS_WORK.load(Acquire));
+        assert!(take().is_none());
+
+        // Register a single bound handle at `addr` with no pending uploads or
+        // mirrors, then release its address range so only `q.unbind` receives
+        // work.
+        let addr = 0x7000_1000u64;
+        let handle = 0xDEAD_BEEFu64;
+        let hosted = dummy_hosted();
+        with_registry(|r| {
+            r.by_address.entry(addr).or_default().push((handle, hosted.clone()));
+        });
+        let _ = release(addr, 0x1000, RELEASES);
+
+        assert!(
+            QUEUE_HAS_WORK.load(Acquire),
+            "release() queuing an unbind-only item must publish QUEUE_HAS_WORK"
+        );
+        let drained = take().expect("take() must drain unbind-only work");
+        assert!(drained.uploads.is_empty());
+        assert!(drained.mirrors.is_empty());
+        assert_eq!(drained.unbind.len(), 1);
+        assert_eq!(drained.unbind[0].0, handle);
+        assert!(Arc::ptr_eq(&drained.unbind[0].1, &hosted));
+
+        // After draining, the flag resets and subsequent take() skips the lock.
+        assert!(!QUEUE_HAS_WORK.load(Acquire));
+        assert!(take().is_none());
     }
 }
